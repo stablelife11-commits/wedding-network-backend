@@ -1,0 +1,16 @@
+# Copy this file to src/main/resources/application-local.properties (gitignored)
+# Run with: --spring.profiles.active=local
+
+# Least-privilege MySQL user (create via: CREATE USER 'wedding_app'@'localhost' IDENTIFIED BY '<strong_pw>'; GRANT SELECT,INSERT,UPDATE,DELETE,ALTER,CREATE,INDEX,REFERENCES ON wedding_network_db.* TO 'wedding_app'@'localhost';)
+spring.datasource.url=jdbc:mysql://localhost:3306/wedding_network_db?serverTimezone=Asia/Kolkata
+spring.datasource.username=wedding_app
+spring.datasource.password=CHANGE_ME_LOCAL_DB_PASSWORD
+
+# At least 32+ bytes Base64/UTF-8 secret for HS256 JWT signing in local dev
+app.jwt.secret=local-dev-only-jwt-secret-key-must-be-at-least-32-chars-long
+
+# Local dev stubs (prints OTPs to console and uses stub notification provider)
+app.notifications.stub=true
+app.cors.allowed-origins=http://localhost:3000,http://localhost:8080,http://10.0.2.2:8080
+spring.jpa.show-sql=true
+

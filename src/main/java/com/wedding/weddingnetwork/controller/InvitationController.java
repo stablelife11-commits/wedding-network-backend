@@ -1,60 +1,57 @@
 package com.wedding.weddingnetwork.controller;
 
-import com.wedding.weddingnetwork.dto.RsvpUpdateRequest;
-import com.wedding.weddingnetwork.entity.Invitation;
+import com.wedding.weddingnetwork.dto.*;
 import com.wedding.weddingnetwork.service.InvitationService;
 import jakarta.validation.Valid;
 import lombok.RequiredArgsConstructor;
 import org.springframework.http.ResponseEntity;
 import org.springframework.web.bind.annotation.*;
 
-import java.util.Map;
-
 @RestController
 @RequestMapping("/api/invitations")
-@CrossOrigin(origins = "*")
 @RequiredArgsConstructor
 public class InvitationController {
 
     private final InvitationService invitationService;
 
-    // 1. Bulk Enqueue for Event with optional targeting by hubId or district
     @PostMapping("/enqueue/{eventId}")
-    public ResponseEntity<Map<String, Object>> enqueueAll(
+    public ResponseEntity<EnqueueResponse> enqueueAll(
             @PathVariable("eventId") Long eventId,
             @RequestParam(value = "hubId", required = false) Long hubId,
-            @RequestParam(value = "district", required = false) String district) {
-        return ResponseEntity.ok(invitationService.enqueueAllForEvent(eventId, hubId, district));
+            @RequestParam(value = "district", required = false) String district,
+            @RequestParam(value = "addressScope", defaultValue = "CURRENT") String addressScope) {
+        return ResponseEntity.ok(invitationService.enqueueAllForEvent(eventId, hubId, district, addressScope));
     }
 
-    // 2. Async Throttled Dispatcher
     @PostMapping("/dispatch/{eventId}")
-    public ResponseEntity<Map<String, String>> startDispatch(@PathVariable("eventId") Long eventId) {
-        if (invitationService.isDispatchRunning(eventId)) {
-            return ResponseEntity.ok(Map.of(
-                    "status", "ALREADY_RUNNING",
-                    "message", "Dispatch is already in progress for event " + eventId
-            ));
-        }
-
-        invitationService.processQueuedInvitations(eventId);
-        return ResponseEntity.ok(Map.of(
-                "status", "DISPATCH_STARTED",
-                "message", "Background throttled dispatch initiated for event " + eventId
-        ));
+    public ResponseEntity<DispatchResponse> startDispatch(@PathVariable("eventId") Long eventId) {
+        return ResponseEntity.ok(invitationService.triggerDispatch(eventId));
     }
 
-    // 3. Guest RSVP Update
+    @GetMapping("/event/{eventId}")
+    public ResponseEntity<PageResponse<InvitationResponse>> getInvitationsByEvent(
+            @PathVariable("eventId") Long eventId,
+            @RequestParam(defaultValue = "0") int page,
+            @RequestParam(defaultValue = "20") int size) {
+        return ResponseEntity.ok(invitationService.getInvitationsByEvent(eventId, page, size));
+    }
+
     @PatchMapping("/rsvp/{invitationId}")
-    public ResponseEntity<Invitation> updateRsvp(
+    public ResponseEntity<InvitationResponse> updateRsvp(
             @PathVariable("invitationId") Long invitationId,
             @Valid @RequestBody RsvpUpdateRequest request) {
         return ResponseEntity.ok(invitationService.updateRsvp(invitationId, request));
     }
 
-    // 4. Live Dashboard Stats
+    @PatchMapping("/rsvp/public/{rsvpToken}")
+    public ResponseEntity<InvitationResponse> updatePublicRsvp(
+            @PathVariable("rsvpToken") String rsvpToken,
+            @Valid @RequestBody RsvpUpdateRequest request) {
+        return ResponseEntity.ok(invitationService.updatePublicRsvp(rsvpToken, request));
+    }
+
     @GetMapping("/stats/{eventId}")
-    public ResponseEntity<Map<String, Object>> getStats(@PathVariable("eventId") Long eventId) {
+    public ResponseEntity<InvitationStatsResponse> getStats(@PathVariable("eventId") Long eventId) {
         return ResponseEntity.ok(invitationService.getEventStats(eventId));
     }
 }

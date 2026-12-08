@@ -1,18 +1,39 @@
 package com.wedding.weddingnetwork.service;
 
-import com.wedding.weddingnetwork.dto.RsvpUpdateRequest;
+import com.wedding.weddingnetwork.dto.*;
+import com.wedding.weddingnetwork.entity.Event;
 import com.wedding.weddingnetwork.entity.Invitation;
+import com.wedding.weddingnetwork.entity.Location;
+import com.wedding.weddingnetwork.entity.Person;
+import com.wedding.weddingnetwork.exception.BadRequestException;
 import com.wedding.weddingnetwork.exception.ResourceNotFoundException;
+import com.wedding.weddingnetwork.exception.UnauthorizedException;
 import com.wedding.weddingnetwork.repository.EventRepository;
 import com.wedding.weddingnetwork.repository.InvitationRepository;
+import com.wedding.weddingnetwork.repository.LocationRepository;
+import com.wedding.weddingnetwork.repository.PersonRepository;
+import com.wedding.weddingnetwork.security.AuthorizationService;
+import com.wedding.weddingnetwork.util.PhoneNumberUtil;
 import lombok.RequiredArgsConstructor;
 import lombok.extern.slf4j.Slf4j;
-import org.springframework.scheduling.annotation.Async;
+import org.springframework.beans.factory.annotation.Value;
+import org.springframework.data.domain.Page;
+import org.springframework.data.domain.PageRequest;
+import org.springframework.data.domain.Pageable;
+import org.springframework.data.domain.Sort;
 import org.springframework.stereotype.Service;
+import org.springframework.transaction.annotation.Transactional;
+import tools.jackson.databind.JsonNode;
+import tools.jackson.databind.ObjectMapper;
 
+import javax.crypto.Mac;
+import javax.crypto.spec.SecretKeySpec;
+import java.nio.charset.StandardCharsets;
+import java.security.MessageDigest;
 import java.time.LocalDateTime;
 import java.util.*;
-import java.util.concurrent.ConcurrentHashMap;
+import java.util.function.Function;
+import java.util.stream.Collectors;
 
 @Service
 @RequiredArgsConstructor
@@ -21,110 +42,258 @@ public class InvitationService {
 
     private final InvitationRepository invitationRepository;
     private final EventRepository eventRepository;
+    private final PersonRepository personRepository;
+    private final LocationRepository locationRepository;
+    private final AuthorizationService authorizationService;
+    private final InvitationDispatchWorker dispatchWorker;
+    private final ObjectMapper objectMapper;
 
-    // In-memory active-event lock to prevent concurrent duplicate dispatches
-    private final Set<Long> activeDispatches = ConcurrentHashMap.newKeySet();
+    @Value("${app.whatsapp.app-secret:}")
+    private String whatsappAppSecret;
 
-    // 1. Bulk Enqueue: Native SQL bulk insert into invitations table (handles 20,000+ instantaneously)
-    public Map<String, Object> enqueueAllForEvent(Long eventId, Long hubId, String district) {
-        if (!eventRepository.existsById(eventId)) {
-            throw new ResourceNotFoundException("Event not found with ID: " + eventId);
-        }
+    @Transactional
+    public EnqueueResponse enqueueAllForEvent(Long eventId, Long hubId, String district, String addressScope) {
+        Event event = eventRepository.findByEventIdAndDeletedAtIsNull(eventId)
+                .orElseThrow(() -> new ResourceNotFoundException("Event not found with ID: " + eventId));
+        authorizationService.assertCanManageEvent(event);
 
-        int newlyQueued = invitationRepository.bulkEnqueueForEvent(eventId, hubId, district);
+        String scope = normalizeAddressScope(addressScope);
+        String cleanDistrict = (district != null && !district.trim().isEmpty()) ? district.trim() : null;
 
-        Map<String, Object> response = new LinkedHashMap<>();
-        response.put("eventId", eventId);
-        response.put("hubId", hubId);
-        response.put("district", district);
-        response.put("newlyQueued", newlyQueued);
-        response.put("message", "Bulk enqueue operation completed successfully");
-        return response;
+        long eligiblePool = invitationRepository.countEligibleTargetPool(hubId, cleanDistrict, scope);
+        int newlyQueued = invitationRepository.bulkEnqueueForEvent(eventId, hubId, cleanDistrict, scope);
+        long skipped = Math.max(0L, eligiblePool - newlyQueued);
+
+        return EnqueueResponse.builder()
+                .eventId(eventId)
+                .hubId(hubId)
+                .district(cleanDistrict)
+                .addressScope(scope)
+                .newlyQueued(newlyQueued)
+                .skippedOrDuplicate(skipped)
+                .message("Bulk enqueue operation completed successfully")
+                .build();
     }
 
-    // 2. Async Throttled Dispatcher: Process in chunks of 100 with event-level concurrency guard
-    @Async("taskExecutor")
-    public void processQueuedInvitations(Long eventId) {
-        if (!activeDispatches.add(eventId)) {
-            log.warn("Dispatch is already in progress for eventId: {}. Skipping duplicate trigger.", eventId);
-            return;
+    public DispatchResponse triggerDispatch(Long eventId) {
+        Event event = eventRepository.findByEventIdAndDeletedAtIsNull(eventId)
+                .orElseThrow(() -> new ResourceNotFoundException("Event not found with ID: " + eventId));
+        authorizationService.assertCanManageEvent(event);
+
+        dispatchWorker.processAvailableBatchesAsync();
+        return DispatchResponse.builder()
+                .status("DISPATCH_STARTED")
+                .claimedCount(0)
+                .message("Durable queue worker triggered for event " + eventId)
+                .build();
+    }
+
+    @Transactional(readOnly = true)
+    public PageResponse<InvitationResponse> getInvitationsByEvent(Long eventId, int page, int size) {
+        Event event = eventRepository.findByEventIdAndDeletedAtIsNull(eventId)
+                .orElseThrow(() -> new ResourceNotFoundException("Event not found with ID: " + eventId));
+        authorizationService.assertCanManageEvent(event);
+
+        int validPage = Math.max(page, 0);
+        int validSize = (size <= 0) ? 20 : Math.min(size, 100);
+        Pageable pageable = PageRequest.of(validPage, validSize, Sort.by("invitationId").ascending());
+        Page<Invitation> invPage = invitationRepository.findByEventId(eventId, pageable);
+
+        Set<Long> personIds = invPage.getContent().stream().map(Invitation::getPersonId).collect(Collectors.toSet());
+        Map<Long, Person> persons = personIds.isEmpty()
+                ? Collections.emptyMap()
+                : personRepository.findActiveByIds(personIds).stream()
+                .collect(Collectors.toMap(Person::getPersonId, Function.identity()));
+
+        Set<Long> locIds = persons.values().stream()
+                .map(p -> p.getCurrentLocationId() != null ? p.getCurrentLocationId() : p.getNativeLocationId())
+                .filter(Objects::nonNull)
+                .collect(Collectors.toSet());
+        Map<Long, Location> locations = locIds.isEmpty()
+                ? Collections.emptyMap()
+                : locationRepository.findAllById(locIds).stream()
+                .collect(Collectors.toMap(Location::getLocationId, Function.identity()));
+
+        Page<InvitationResponse> mapped = invPage.map(inv -> toResponse(inv, persons, locations));
+        return PageResponse.from(mapped);
+    }
+
+    @Transactional
+    public InvitationResponse updateRsvp(Long invitationId, RsvpUpdateRequest request) {
+        Invitation inv = invitationRepository.findById(invitationId)
+                .orElseThrow(() -> new ResourceNotFoundException("Invitation not found with ID: " + invitationId));
+        Event event = eventRepository.findByEventIdAndDeletedAtIsNull(inv.getEventId())
+                .orElseThrow(() -> new ResourceNotFoundException("Event not found with ID: " + inv.getEventId()));
+
+        authorizationService.assertCanUpdateRsvp(inv, event);
+        return applyRsvpUpdate(inv, request);
+    }
+
+    @Transactional
+    public InvitationResponse updatePublicRsvp(String rsvpToken, RsvpUpdateRequest request) {
+        if (rsvpToken == null || rsvpToken.isBlank()) {
+            throw new BadRequestException("RSVP token is required");
+        }
+        Invitation inv = invitationRepository.findByRsvpToken(rsvpToken.trim())
+                .orElseThrow(() -> new ResourceNotFoundException("Invalid or unknown RSVP token"));
+        return applyRsvpUpdate(inv, request);
+    }
+
+    @Transactional(readOnly = true)
+    public InvitationStatsResponse getEventStats(Long eventId) {
+        Event event = eventRepository.findByEventIdAndDeletedAtIsNull(eventId)
+                .orElseThrow(() -> new ResourceNotFoundException("Event not found with ID: " + eventId));
+        authorizationService.assertCanManageEvent(event);
+
+        InvitationRepository.EventInvitationStats stats = invitationRepository.getEventInvitationStats(eventId);
+        return InvitationStatsResponse.builder()
+                .eventId(eventId)
+                .totalInvitations(stats != null ? stats.getTotalInvitations() : 0L)
+                .queued(stats != null ? stats.getQueued() : 0L)
+                .processing(stats != null ? stats.getProcessing() : 0L)
+                .sent(stats != null ? stats.getSent() : 0L)
+                .delivered(stats != null ? stats.getDelivered() : 0L)
+                .failed(stats != null ? stats.getFailed() : 0L)
+                .totalConfirmedGuests(stats != null ? stats.getConfirmedGuests() : 0L)
+                .declinedGuests(stats != null ? stats.getDeclinedGuests() : 0L)
+                .maybeGuests(stats != null ? stats.getMaybeGuests() : 0L)
+                .pendingRsvp(stats != null ? stats.getPendingRsvp() : 0L)
+                .build();
+    }
+
+    @Transactional
+    public void processWhatsappWebhook(String rawPayload, String signatureHeader) {
+        if (whatsappAppSecret != null && !whatsappAppSecret.isBlank()) {
+            verifyMetaSignature(rawPayload, signatureHeader, whatsappAppSecret);
         }
 
-        log.info("Starting async invitation dispatch for eventId: {}", eventId);
         try {
-            while (true) {
-                // Fetch next 100 QUEUED records
-                List<Invitation> chunk = invitationRepository.findTop100ByEventIdAndDeliveryStatusOrderByInvitationIdAsc(eventId, "QUEUED");
-                if (chunk.isEmpty()) {
-                    log.info("No more queued invitations for eventId: {}. Dispatch complete.", eventId);
-                    break;
-                }
-
-                for (Invitation inv : chunk) {
-                    try {
-                        // Simulate WhatsApp Cloud API message send
-                        inv.setDeliveryStatus("SENT");
-                        inv.setProviderMessageId("wamid_" + UUID.randomUUID().toString().replace("-", "").substring(0, 16));
-                        inv.setUpdatedAt(LocalDateTime.now());
-                        invitationRepository.save(inv);
-
-                        // Throttled Rate Limit: ~50 msg/sec (20ms interval) to adhere to provider quotas
-                        Thread.sleep(20);
-                    } catch (InterruptedException ie) {
-                        Thread.currentThread().interrupt();
-                        log.error("Dispatch thread interrupted for eventId: {}", eventId);
-                        return;
-                    } catch (Exception e) {
-                        log.error("Failed to dispatch invitation ID: {} - {}", inv.getInvitationId(), e.getMessage());
-                        inv.setDeliveryStatus("FAILED");
-                        byte currentRetries = inv.getRetryCount() != null ? inv.getRetryCount() : 0;
-                        inv.setRetryCount((byte) (currentRetries + 1));
-                        inv.setUpdatedAt(LocalDateTime.now());
-                        invitationRepository.save(inv);
+            JsonNode root = objectMapper.readTree(rawPayload);
+            JsonNode entries = root.path("entry");
+            if (!entries.isArray()) {
+                return;
+            }
+            for (JsonNode entry : entries) {
+                for (JsonNode change : entry.path("changes")) {
+                    for (JsonNode statusNode : change.path("value").path("statuses")) {
+                        String messageId = statusNode.path("id").asString(null);
+                        String status = statusNode.path("status").asString("").toLowerCase();
+                        if (messageId != null && !messageId.isBlank()) {
+                            updateDeliveryStatusFromWebhook(messageId, status);
+                        }
                     }
                 }
             }
-        } finally {
-            activeDispatches.remove(eventId);
-            log.info("Dispatch finished and event lock released for eventId: {}", eventId);
+        } catch (UnauthorizedException ue) {
+            throw ue;
+        } catch (Exception ex) {
+            log.warn("Failed to parse WhatsApp webhook payload: {}", ex.getMessage());
+            throw new BadRequestException("Invalid WhatsApp webhook payload");
         }
     }
 
-    public boolean isDispatchRunning(Long eventId) {
-        return activeDispatches.contains(eventId);
+    private void updateDeliveryStatusFromWebhook(String providerMessageId, String status) {
+        invitationRepository.findByProviderMessageId(providerMessageId).ifPresent(inv -> {
+            switch (status) {
+                case "delivered", "read" -> inv.setDeliveryStatus("DELIVERED");
+                case "sent" -> {
+                    if (!"DELIVERED".equals(inv.getDeliveryStatus())) {
+                        inv.setDeliveryStatus("SENT");
+                    }
+                }
+                case "failed" -> inv.setDeliveryStatus("FAILED");
+                default -> {
+                    return;
+                }
+            }
+            inv.setUpdatedAt(LocalDateTime.now());
+            invitationRepository.save(inv);
+        });
     }
 
-    // 3. Guest RSVP Update
-    public Invitation updateRsvp(Long invitationId, RsvpUpdateRequest request) {
-        Invitation inv = invitationRepository.findById(invitationId)
-                .orElseThrow(() -> new ResourceNotFoundException("Invitation not found with ID: " + invitationId));
+    private void verifyMetaSignature(String payload, String signatureHeader, String secret) {
+        if (signatureHeader == null || !signatureHeader.startsWith("sha256=")) {
+            throw new UnauthorizedException("Missing or malformed X-Hub-Signature-256 header");
+        }
+        String providedHex = signatureHeader.substring("sha256=".length()).trim().toLowerCase();
+        try {
+            Mac mac = Mac.getInstance("HmacSHA256");
+            mac.init(new SecretKeySpec(secret.getBytes(StandardCharsets.UTF_8), "HmacSHA256"));
+            byte[] computed = mac.doFinal(payload.getBytes(StandardCharsets.UTF_8));
+            String expectedHex = HexFormat.of().formatHex(computed);
+            if (!MessageDigest.isEqual(
+                    expectedHex.getBytes(StandardCharsets.UTF_8),
+                    providedHex.getBytes(StandardCharsets.UTF_8))) {
+                throw new UnauthorizedException("Invalid webhook signature");
+            }
+        } catch (UnauthorizedException ue) {
+            throw ue;
+        } catch (Exception ex) {
+            throw new UnauthorizedException("Webhook signature verification failed");
+        }
+    }
 
-        inv.setRsvpStatus(request.getStatus().toUpperCase());
+    private InvitationResponse applyRsvpUpdate(Invitation inv, RsvpUpdateRequest request) {
+        inv.setRsvpStatus(request.getStatus().toUpperCase().trim());
         if (request.getGuestCount() != null) {
             inv.setGuestCount(request.getGuestCount());
         }
         inv.setUpdatedAt(LocalDateTime.now());
-        return invitationRepository.save(inv);
+        Invitation saved = invitationRepository.save(inv);
+
+        Map<Long, Person> persons = personRepository.findActiveByIds(List.of(saved.getPersonId())).stream()
+                .collect(Collectors.toMap(Person::getPersonId, Function.identity()));
+        Person p = persons.get(saved.getPersonId());
+        Map<Long, Location> locations = Collections.emptyMap();
+        if (p != null) {
+            Long locId = p.getCurrentLocationId() != null ? p.getCurrentLocationId() : p.getNativeLocationId();
+            if (locId != null) {
+                locations = locationRepository.findById(locId)
+                        .map(l -> Map.of(l.getLocationId(), l))
+                        .orElse(Collections.emptyMap());
+            }
+        }
+        return toResponse(saved, persons, locations);
     }
 
-    // 4. Live Dashboard Stats: Single optimized native SQL aggregate query
-    public Map<String, Object> getEventStats(Long eventId) {
-        if (!eventRepository.existsById(eventId)) {
-            throw new ResourceNotFoundException("Event not found with ID: " + eventId);
+    private InvitationResponse toResponse(
+            Invitation inv, Map<Long, Person> persons, Map<Long, Location> locations) {
+        Person p = persons.get(inv.getPersonId());
+        String guestName = p != null ? p.getFullName() : null;
+        String maskedPhone = p != null ? PhoneNumberUtil.maskPhone(p.getPhoneNumber()) : null;
+        String cityDistrict = null;
+        if (p != null) {
+            Long locId = p.getCurrentLocationId() != null ? p.getCurrentLocationId() : p.getNativeLocationId();
+            if (locId != null && locations.containsKey(locId)) {
+                Location loc = locations.get(locId);
+                cityDistrict = loc.getVillageCity() + ", " + loc.getDistrict();
+            }
         }
 
-        InvitationRepository.EventInvitationStats stats = invitationRepository.getEventInvitationStats(eventId);
+        return InvitationResponse.builder()
+                .invitationId(inv.getInvitationId())
+                .eventId(inv.getEventId())
+                .personId(inv.getPersonId())
+                .guestName(guestName)
+                .maskedPhoneNumber(maskedPhone)
+                .cityDistrict(cityDistrict)
+                .channel(inv.getChannel())
+                .deliveryStatus(inv.getDeliveryStatus())
+                .retryCount(inv.getRetryCount())
+                .rsvpStatus(inv.getRsvpStatus())
+                .guestCount(inv.getGuestCount())
+                .updatedAt(inv.getUpdatedAt())
+                .build();
+    }
 
-        Map<String, Object> response = new LinkedHashMap<>();
-        response.put("eventId", eventId);
-        response.put("totalInvitations", stats != null ? stats.getTotalInvitations() : 0L);
-        response.put("queued", stats != null ? stats.getQueued() : 0L);
-        response.put("sent", stats != null ? stats.getSent() : 0L);
-        response.put("delivered", stats != null ? stats.getDelivered() : 0L);
-        response.put("failed", stats != null ? stats.getFailed() : 0L);
-        response.put("totalConfirmedGuests", stats != null ? stats.getConfirmedGuests() : 0L);
-        response.put("declinedGuests", stats != null ? stats.getDeclinedGuests() : 0L);
-        response.put("pendingRsvp", stats != null ? stats.getPendingRsvp() : 0L);
-        return response;
+    private String normalizeAddressScope(String scope) {
+        if (scope == null || scope.isBlank()) {
+            return "CURRENT";
+        }
+        String upper = scope.toUpperCase().trim();
+        if (!"CURRENT".equals(upper) && !"NATIVE".equals(upper)) {
+            throw new BadRequestException("addressScope must be CURRENT or NATIVE");
+        }
+        return upper;
     }
 }

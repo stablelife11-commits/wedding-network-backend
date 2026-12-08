@@ -1,5 +1,6 @@
 package com.wedding.weddingnetwork.dto;
 
+import jakarta.validation.constraints.Max;
 import jakarta.validation.constraints.Min;
 import jakarta.validation.constraints.NotBlank;
 import jakarta.validation.constraints.Pattern;
@@ -18,6 +19,6 @@ public class RsvpUpdateRequest {
     private String status;
 
     @Min(value = 1, message = "Guest count must be at least 1")
-    private Byte guestCount;
+    @Max(value = 250, message = "Guest count cannot exceed 250")
+    private Integer guestCount;
 }
-
