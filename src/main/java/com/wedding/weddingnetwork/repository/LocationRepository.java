@@ -54,4 +54,38 @@ public interface LocationRepository extends JpaRepository<Location, Long> {
             @Param("prefix") String prefix,
             Pageable pageable
     );
+
+    @Query("SELECT DISTINCT l.district FROM Location l WHERE l.district IS NOT NULL ORDER BY l.district ASC")
+List<String> findDistinctDistricts();
+
+@Query("""
+    SELECT DISTINCT l.tehsil FROM Location l
+    WHERE l.tehsil IS NOT NULL
+      AND (:district IS NULL OR LOWER(l.district) = LOWER(:district))
+    ORDER BY l.tehsil ASC
+    """)
+List<String> findDistinctTehsils(@Param("district") String district);
+
+@Query("""
+    SELECT DISTINCT l.postOffice FROM Location l
+    WHERE l.postOffice IS NOT NULL
+      AND (:district IS NULL OR LOWER(l.district) = LOWER(:district))
+      AND (:tehsil IS NULL OR LOWER(l.tehsil) = LOWER(:tehsil))
+    ORDER BY l.postOffice ASC
+    """)
+List<String> findDistinctPostOffices(@Param("district") String district, @Param("tehsil") String tehsil);
+
+@Query("""
+    SELECT DISTINCT l.villageCity FROM Location l
+    WHERE l.villageCity IS NOT NULL
+      AND (:district IS NULL OR LOWER(l.district) = LOWER(:district))
+      AND (:tehsil IS NULL OR LOWER(l.tehsil) = LOWER(:tehsil))
+      AND (:postOffice IS NULL OR LOWER(l.postOffice) = LOWER(:postOffice))
+    ORDER BY l.villageCity ASC
+    """)
+List<String> findDistinctVillages(
+        @Param("district") String district,
+        @Param("tehsil") String tehsil,
+        @Param("postOffice") String postOffice
+);
 }

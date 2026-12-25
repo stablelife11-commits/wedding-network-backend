@@ -26,6 +26,7 @@ import org.springframework.transaction.support.TransactionTemplate;
 import java.util.List;
 import java.util.Optional;
 import java.util.regex.Pattern;
+import com.wedding.weddingnetwork.dto.LocationDropdownOptionsResponse;
 
 @Service
 @RequiredArgsConstructor
@@ -186,6 +187,21 @@ public class LocationService {
                 .longitude(first.getLongitude())
                 .build();
     }
+
+    @Transactional(readOnly = true)
+public LocationDropdownOptionsResponse getDropdownOptions(
+        String district, String tehsil, String postOffice) {
+    String cleanDistrict = trimToNull(district);
+    String cleanTehsil = trimToNull(tehsil);
+    String cleanPost = trimToNull(postOffice);
+
+    return LocationDropdownOptionsResponse.builder()
+            .districts(locationRepository.findDistinctDistricts())
+            .tehsils(locationRepository.findDistinctTehsils(cleanDistrict))
+            .postOffices(locationRepository.findDistinctPostOffices(cleanDistrict, cleanTehsil))
+            .villages(locationRepository.findDistinctVillages(cleanDistrict, cleanTehsil, cleanPost))
+            .build();
+}
 
     public LocationResponse toResponse(Location loc) {
         if (loc == null) {

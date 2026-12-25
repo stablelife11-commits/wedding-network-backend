@@ -147,6 +147,14 @@ public class NetworkController {
         return ResponseEntity.ok(locationService.getAllLocations(page, size));
     }
 
+    @GetMapping("/locations/dropdown-options")
+public ResponseEntity<LocationDropdownOptionsResponse> getLocationDropdownOptions(
+        @RequestParam(value = "district", required = false) String district,
+        @RequestParam(value = "tehsil", required = false) String tehsil,
+        @RequestParam(value = "postOffice", required = false) String postOffice) {
+    return ResponseEntity.ok(locationService.getDropdownOptions(district, tehsil, postOffice));
+}
+
     @GetMapping("/location/{id}")
     public ResponseEntity<LocationResponse> getLocationById(@PathVariable("id") Long id) {
         return ResponseEntity.ok(locationService.getLocationById(id));
